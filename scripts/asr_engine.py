@@ -28,6 +28,8 @@ CACHE_DIR = Path.home() / ".local" / "cache" / "heimgewebe" / "asr"
 HF_HOME_DIR = CACHE_DIR / "hf_home"
 HF_HUB_CACHE_DIR = HF_HOME_DIR / "hub"
 FASTER_WHISPER_MODEL_DIR = CACHE_DIR / "fw_models"
+NIX_LD_ROOT = Path("/run/current-system/sw/share/nix-ld/lib")
+NVIDIA_DRIVER_ROOT = Path("/run/opengl-driver/lib")
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
@@ -265,8 +267,34 @@ def get_venv_path(engine_name: str) -> Path:
     return CACHE_DIR / f"venv_{engine_name}"
 
 
+def native_runtime_root() -> Path:
+    return STATE_DIR / "native-runtime"
+
+
+def media_tool(name: str) -> str | None:
+    native = native_runtime_root() / "bin" / name
+    if (NIX_LD_ROOT / "ld.so").is_file() and native.is_file() and os.access(native, os.X_OK):
+        return str(native)
+    return shutil.which(name)
+
+
 def backend_env(*, offline: bool) -> dict[str, str]:
     env = os.environ.copy()
+    # NixOS exposes a generation-stable compatibility loader and driver path.
+    # Do not inherit a fallback OS's dynamic loader or broad library directories.
+    # This applies to ASR child processes only, not the user's session.
+    loader = NIX_LD_ROOT / "ld.so"
+    if loader.is_file():
+        runtime = native_runtime_root()
+        paths = [NVIDIA_DRIVER_ROOT, NIX_LD_ROOT]
+        if (runtime / "lib").is_dir():
+            paths.append(runtime / "lib")
+        library_path = os.pathsep.join(map(str, paths))
+        env["NIX_LD"] = str(loader)
+        env["NIX_LD_LIBRARY_PATH"] = library_path
+        env["LD_LIBRARY_PATH"] = library_path
+        if (runtime / "bin").is_dir():
+            env["PATH"] = str(runtime / "bin") + os.pathsep + env.get("PATH", os.defpath)
     for key in (
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -291,9 +319,12 @@ def backend_env(*, offline: bool) -> dict[str, str]:
 
 
 def get_audio_duration(audio_path: Path) -> float:
+    ffprobe = media_tool("ffprobe")
+    if ffprobe is None:
+        raise RuntimeError("ffprobe is required to determine media duration")
     result = subprocess.run(
         [
-            "ffprobe",
+            ffprobe,
             "-v",
             "error",
             "-show_entries",
@@ -493,9 +524,10 @@ def package_probe(engine_name: str) -> tuple[bool, str]:
         if not pyav_version or not all(part.isdigit() for part in pyav_version.split(".")):
             return False, "pyav-pin-invalid"
         code = (
-            "import importlib.metadata as m; import faster_whisper; import ctranslate2; "
+            "import importlib.metadata as m; import ctypes; import faster_whisper; import ctranslate2; "
             f"assert m.version('av') == {pyav_version!r}, 'pyav-version-mismatch'; "
             "assert ctranslate2.get_cuda_device_count() > 0, 'ctranslate2-cuda-unavailable'; "
+            "ctypes.CDLL('libcublas.so.12'); ctypes.CDLL('libcudnn.so.9'); "
             f"print(m.version('{distribution}'))"
         )
     elif engine_name == "parakeet":
@@ -529,8 +561,8 @@ def cmd_doctor(args: argparse.Namespace) -> bool:
     check_runnable(engine_conf, engine_name)
 
     ok = True
-    for tool in _inference_tools(engine_name):
-        present = shutil.which(tool) is not None
+    for tool in ("ffprobe", *_inference_tools(engine_name)):
+        present = media_tool(tool) is not None
         logging.info("%s %s", "[OK]" if present else "[MISSING]", tool)
         ok = ok and present
 
@@ -564,12 +596,13 @@ def cmd_setup(args: argparse.Namespace) -> None:
     venv_path = get_venv_path(engine_name)
     CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     HF_HUB_CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = backend_env(offline=False)
     subprocess.run(
         ["uv", "venv", "--python", "3.12", "--clear", str(venv_path)],
+        env=env,
         check=True,
     )
     python_exec = str(venv_path / "bin" / "python")
-    env = backend_env(offline=False)
 
     if engine_name == "qwen":
         subprocess.run(

@@ -294,27 +294,27 @@ def test_doctor_is_read_only(monkeypatch):
         run.assert_not_called()
 
 
-def test_doctor_checks_only_engine_inference_tools(monkeypatch):
+def test_doctor_checks_route_and_engine_inference_tools(monkeypatch):
     observed: list[str] = []
 
     def which(tool: str) -> str | None:
         observed.append(tool)
-        return f"/usr/bin/{tool}" if tool == "ffmpeg" else None
+        return f"/usr/bin/{tool}" if tool in {"ffmpeg", "ffprobe"} else None
 
-    monkeypatch.setattr(asr_engine.shutil, "which", which)
+    monkeypatch.setattr(asr_engine, "media_tool", which)
     monkeypatch.setattr(asr_engine, "package_probe", lambda _engine: (True, "pinned"))
     monkeypatch.setattr(asr_engine, "model_cache_ready", lambda _engine: True)
 
     assert asr_engine.cmd_doctor(Namespace(engine="qwen")) is True
-    assert observed == ["ffmpeg"]
+    assert observed == ["ffprobe", "ffmpeg"]
 
     observed.clear()
     assert asr_engine.cmd_doctor(Namespace(engine="parakeet")) is True
-    assert observed == ["ffmpeg"]
+    assert observed == ["ffprobe", "ffmpeg"]
 
     observed.clear()
     assert asr_engine.cmd_doctor(Namespace(engine="faster-whisper")) is True
-    assert observed == []
+    assert observed == ["ffprobe"]
 
 
 @pytest.mark.parametrize(
@@ -376,6 +376,8 @@ def test_faster_whisper_probe_rejects_pyav19_api_drift(tmp_path, monkeypatch):
         False, "package-or-cuda-probe-failed"
     )
     assert "m.version('av') == '18.1.0'" in observed[0]
+    assert "libcublas.so.12" in observed[0]
+    assert "libcudnn.so.9" in observed[0]
 
 
 def test_setup_is_explicit_and_uses_isolated_qwen_package(tmp_path, monkeypatch):
@@ -1199,3 +1201,49 @@ def test_parser_exposes_cloud_only_as_explicit_flags():
     assert args.escalate_to_cloud is False
     assert args.allow_metered_cloud is False
     assert asr_engine.load_policy()["default_engine"] == "faster-whisper"
+
+def test_native_runtime_env_is_scoped_and_uses_stable_paths(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    loader = tmp_path / "nix-ld"
+    driver = tmp_path / "driver"
+    loader.mkdir()
+    (loader / "ld.so").touch()
+    driver.mkdir()
+    runtime = state / "native-runtime"
+    (runtime / "lib").mkdir(parents=True)
+    (runtime / "bin").mkdir()
+    ffprobe = runtime / "bin" / "ffprobe"
+    ffprobe.touch()
+    ffprobe.chmod(0o700)
+    monkeypatch.setattr(asr_engine, "STATE_DIR", state)
+    monkeypatch.setattr(asr_engine, "NIX_LD_ROOT", loader)
+    monkeypatch.setattr(asr_engine, "NVIDIA_DRIVER_ROOT", driver)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/old-os/lib")
+    monkeypatch.setenv("NIX_LD", "/old-os/ld.so")
+    monkeypatch.setenv("NIX_LD_LIBRARY_PATH", "/old-os/lib")
+    monkeypatch.setenv("PATH", "/usr/bin")
+    env = asr_engine.backend_env(offline=True)
+    assert env["NIX_LD"] == str(loader / "ld.so")
+    expected = ":".join(map(str, (driver, loader, runtime / "lib")))
+    assert env["LD_LIBRARY_PATH"] == expected
+    assert env["NIX_LD_LIBRARY_PATH"] == expected
+    assert env["PATH"] == str(runtime / "bin") + ":/usr/bin"
+    assert asr_engine.media_tool("ffprobe") == str(ffprobe)
+    import os
+    assert os.environ["LD_LIBRARY_PATH"] == "/old-os/lib"
+
+
+def test_non_nixos_backend_environment_retains_platform_loader(tmp_path, monkeypatch):
+    monkeypatch.setattr(asr_engine, "NIX_LD_ROOT", tmp_path / "absent")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/platform/lib")
+    monkeypatch.setenv("NIX_LD", "/platform/loader")
+    env = asr_engine.backend_env(offline=True)
+    assert env["LD_LIBRARY_PATH"] == "/platform/lib"
+    assert env["NIX_LD"] == "/platform/loader"
+
+
+def test_doctor_rejects_missing_route_ffprobe(monkeypatch):
+    monkeypatch.setattr(asr_engine, "media_tool", lambda _tool: None)
+    monkeypatch.setattr(asr_engine, "package_probe", lambda _engine: (True, "1.2.1"))
+    monkeypatch.setattr(asr_engine, "model_cache_ready", lambda _engine: True)
+    assert asr_engine.cmd_doctor(Namespace(engine="faster-whisper")) is False
