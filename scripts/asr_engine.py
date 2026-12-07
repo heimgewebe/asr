@@ -333,6 +333,7 @@ def get_audio_duration(audio_path: Path) -> float:
             "default=noprint_wrappers=1:nokey=1",
             str(audio_path),
         ],
+        env=backend_env(offline=True),
         capture_output=True,
         text=True,
         check=False,

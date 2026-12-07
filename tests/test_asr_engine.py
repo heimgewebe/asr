@@ -1233,6 +1233,24 @@ def test_native_runtime_env_is_scoped_and_uses_stable_paths(tmp_path, monkeypatc
     assert os.environ["LD_LIBRARY_PATH"] == "/old-os/lib"
 
 
+def test_duration_probe_uses_offline_native_child_environment(tmp_path, monkeypatch):
+    audio = tmp_path / "synthetic.wav"
+    environment = {"LD_LIBRARY_PATH": "/native/lib", "HF_HUB_OFFLINE": "1"}
+    monkeypatch.setattr(asr_engine, "media_tool", lambda name: "/native/bin/" + name)
+
+    def backend_env(*, offline):
+        assert offline is True
+        return environment
+
+    monkeypatch.setattr(asr_engine, "backend_env", backend_env)
+    with patch.object(asr_engine.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = "1.000000"
+        assert asr_engine.get_audio_duration(audio) == 1.0
+        assert run.call_args.args[0][0] == "/native/bin/ffprobe"
+        assert run.call_args.kwargs["env"] == environment
+
+
 def test_non_nixos_backend_environment_retains_platform_loader(tmp_path, monkeypatch):
     monkeypatch.setattr(asr_engine, "NIX_LD_ROOT", tmp_path / "absent")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/platform/lib")
