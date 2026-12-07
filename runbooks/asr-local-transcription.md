@@ -127,3 +127,37 @@ Dieses Runbook etabliert ausdrücklich nicht:
 - Merge- oder Deployment-Reife.
 
 Stand der Erstverifikation: 2026-09-07.
+
+## NixOS: native application runtime
+
+Use the host's pinned Nixpkgs package set to instantiate
+`nix/native-runtime.nix` (with CUDA redistribution packages permitted) and
+keep the resulting closure rooted at
+`~/.local/state/heimgewebe/asr/native-runtime` using a Nix out-link.
+For example, on Heim-PC, from the ASR repository (the host flake supplies
+the locked input; no second Nixpkgs lock is introduced):
+
+```bash
+nix build --impure --out-link "$HOME/.local/state/heimgewebe/asr/native-runtime" \
+  --expr 'let
+    host = builtins.getFlake ("path:" + builtins.getEnv "HOME" + "/repos/heim-pc/nixos/system");
+    pkgs = import host.inputs.nixpkgs.outPath {
+      system = builtins.currentSystem;
+      config.allowUnfree = true;
+    };
+  in import ./nix/native-runtime.nix { inherit pkgs; }'
+```
+
+This supplies CUDA 12 cuBLAS/cuDNN/runtime and FFmpeg/FFprobe without
+altering the system generation or the shared model cache. The ASR child
+environment uses the current system's stable nix-ld and NVIDIA driver
+paths, plus this application closure. Do not copy libc or CUDA libraries
+from a mounted fallback operating system.
+
+On a legacy installation, an old shell wrapper at the venv's
+`bin/python` may override the child environment. Inspect it before
+changing anything. Restore the normal UV-managed Python symlink only if
+its actual interpreter and venv configuration are verified; preserve
+the old wrapper for rollback. Do not recreate the model cache.
+After provisioning, run `doctor` and an offline synthetic audio
+transcription through the canonical route before considering it ready.
